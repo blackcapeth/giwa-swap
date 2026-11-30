@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Address } from "viem";
-import { formatUsd, hueFromAddress, shortAddress, statusLabel } from "../format";
+import { formatTokenPrice, formatUsd, hueFromAddress, shortAddress, statusLabel } from "../format";
 import type { Market, MarketSource } from "../markets";
 
 type MarketListProps = {
@@ -11,6 +11,8 @@ type MarketListProps = {
   error: string | null;
   source: MarketSource | null;
   selected: Address | null;
+  /** Spot price in the quote token, read from each curve. Used when no USD price is available. */
+  prices: ReadonlyMap<string, number>;
   onSelect: (market: Market) => void;
   onRetry: () => void;
 };
@@ -23,6 +25,7 @@ export function MarketList({
   error,
   source,
   selected,
+  prices,
   onSelect,
   onRetry,
 }: MarketListProps) {
@@ -101,7 +104,8 @@ export function MarketList({
 
       <ul className="market-list">
         {shown.map((market) => {
-          const price = formatUsd(market.priceUsd);
+          const price =
+            formatUsd(market.priceUsd) ?? formatTokenPrice(prices.get(market.token.toLowerCase()), market.quoteSymbol === "WETH" ? "ETH" : market.quoteSymbol);
           const active = selected?.toLowerCase() === market.token.toLowerCase();
           return (
             <li key={market.token}>
@@ -123,7 +127,9 @@ export function MarketList({
                   </em>
                 </span>
                 <span className={`pill status-${market.status}`}>{statusLabel(market.status)}</span>
-                <span className="price">{price ?? "Price unavailable"}</span>
+                <span className="price" title={market.priceUsd ? "USD price from the Ammora data API" : "Spot price on the bonding curve"}>
+                  {price ?? (market.status === 3 ? "Graduated" : "—")}
+                </span>
               </button>
             </li>
           );

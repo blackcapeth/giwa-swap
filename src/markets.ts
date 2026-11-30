@@ -275,6 +275,31 @@ async function readLaunchLogs(from: bigint, to: bigint) {
   return null;
 }
 
+const Q64 = 2 ** 64;
+
+/**
+ * Spot price of each bonding curve, in quote tokens (WETH) per launch token.
+ * One `sqrtPrice()` read per curve: price = (sqrtPrice / 2^64)^2, scaled by the decimals gap.
+ * Graduated launches trade in another pool and are skipped.
+ */
+export async function readCurvePrices(markets: readonly Market[]): Promise<Map<string, number>> {
+  const curves = markets.filter((market) => market.model === "dbc" && (market.status === 1 || market.status === 2));
+  const prices = new Map<string, number>();
+  await mapLimited(curves, 3, async (market) => {
+    try {
+      const sqrt = await readWithRetry(() =>
+        scanClient.readContract({ address: market.curve, abi: ammoraLaunchPoolV4Abi, functionName: "sqrtPrice" }),
+      );
+      const root = Number(sqrt) / Q64;
+      const price = root * root * 10 ** (market.decimals - market.quoteDecimals);
+      if (Number.isFinite(price) && price > 0) prices.set(market.token.toLowerCase(), price);
+    } catch {
+      // Leave this launch without a price.
+    }
+  });
+  return prices;
+}
+
 async function readWithRetry<T>(read: () => Promise<T>, attempts = 4): Promise<T> {
   let delay = 500;
   let last: unknown;

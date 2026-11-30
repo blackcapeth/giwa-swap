@@ -59,6 +59,20 @@ export function formatUsd(value: number | null): string | null {
   return `$${value.toPrecision(3)}`;
 }
 
+const SUBSCRIPT = "₀₁₂₃₄₅₆₇₈₉";
+
+/** Small token prices such as 0.000000001 read as 0.0₈1. */
+export function formatTokenPrice(value: number | null | undefined, symbol: string): string | null {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return null;
+  if (value >= 0.0001) {
+    return `${value.toLocaleString("en-US", { maximumSignificantDigits: 4 })} ${symbol}`;
+  }
+  const zeros = -Math.floor(Math.log10(value)) - 1;
+  const digits = Math.round(value * 10 ** (zeros + 4)).toString().replace(/0+$/, "") || "0";
+  const count = [...String(zeros)].map((digit) => SUBSCRIPT[Number(digit)]).join("");
+  return `0.0${count}${digits} ${symbol}`;
+}
+
 export function formatBps(bps: number): string {
   return `${(bps / 100).toFixed(2)}%`;
 }

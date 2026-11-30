@@ -10,6 +10,7 @@ import { amountDraft, formatAmount, formatBps, parseAmount, shortAddress } from 
 import {
   initialMarkets,
   preferredMarket,
+  readCurvePrices,
   refreshMarkets,
   saveCachedMarkets,
   type Market,
@@ -108,6 +109,7 @@ export function App() {
   const [listStatus, setListStatus] = useState<string | null>(null);
   const [listLoading, setListLoading] = useState(() => initialMarkets().length === 0);
   const [reloadKey, setReloadKey] = useState(0);
+  const [prices, setPrices] = useState<ReadonlyMap<string, number>>(() => new Map());
 
   const urlToken = useRef<string | null>(tokenFromUrl());
   const [tokenIn, setTokenIn] = useState<Address | null>(() => {
@@ -206,6 +208,34 @@ export function App() {
     setTokenIn(payTokenFor(market));
     setTokenOut(market.token);
   }, [markets, tokenIn, tokenOut]);
+
+  // Curve prices: read once the list is in, then every minute while the tab is visible.
+  const priceKey = markets.map((item) => `${item.token}:${item.status}`).join(",");
+  useEffect(() => {
+    let alive = true;
+    let retry = 0;
+    const expected = markets.filter((item) => item.model === "dbc" && (item.status === 1 || item.status === 2)).length;
+    const load = (allowRetry: boolean) => {
+      void readCurvePrices(markets).then((next) => {
+        if (!alive) return;
+        // Keep earlier prices for curves the busy RPC did not answer this time.
+        if (next.size > 0) setPrices((previous) => new Map([...previous, ...next]));
+        if (allowRetry && next.size < expected) retry = window.setTimeout(() => load(false), 8_000);
+      });
+    };
+    const first = window.setTimeout(() => load(true), 1_500);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") load(true);
+    }, 60_000);
+    return () => {
+      alive = false;
+      window.clearTimeout(first);
+      window.clearTimeout(retry);
+      window.clearInterval(timer);
+    };
+    // priceKey covers the parts of `markets` that matter here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [priceKey]);
 
   const tokens = useMemo(() => tokenChoices(markets), [markets]);
   const payToken = tokens.find((token) => token.address === tokenIn) ?? null;
@@ -755,6 +785,7 @@ export function App() {
           error={listError}
           source={source}
           selected={tokenOut}
+          prices={prices}
           onSelect={(market) => {
             setTokenIn(payTokenFor(market));
             setTokenOut(market.token);
