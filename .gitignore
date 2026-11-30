@@ -5,3 +5,5 @@ dist
 .env.*
 *.local
 .vite
+wallet.json
+*.wallet.json

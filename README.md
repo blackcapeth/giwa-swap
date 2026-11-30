@@ -35,6 +35,8 @@ npm run dev
 
 The Vite base path is `/giwa-swap/`, matching GitHub Pages. `npm run build` typechecks and writes `dist/`. `npm run quote` requests one read-only quote against GIWA Sepolia. It does not sign or send a transaction.
 
+`npm run swap-test -- <wallet.json> [amount]` sends a real swap on GIWA Sepolia from a test wallet: it wraps ETH to WETH if needed, quotes with `AmmoraRouteClient`, then approves and swaps through `AmmoraSwapClient.prepareExactIn` the same way the app does (default `0.0005` WETH into the first trading launch). `wallet.json` must hold `{ "privateKey": "0x…" }`. Keep that file outside the repo and use a testnet-only wallet; the script refuses to run on any chain other than 91342.
+
 ## Deploy
 
 Pushes to `main` run `.github/workflows/pages.yml`. The workflow uses `actions/configure-pages`, `actions/upload-pages-artifact`, and `actions/deploy-pages`. GitHub Pages is set to deploy from GitHub Actions.
