@@ -103,7 +103,7 @@ export function SwapCard(props: SwapCardProps) {
                   onChange={(event) => {
                     const next = event.target.value;
                     setCustomSlippage(next);
-                    const parsed = Number(next);
+                    const parsed = Number(next.replace(",", "."));
                     if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 5) {
                       props.onSlippage(Math.round(parsed * 100));
                     }
@@ -174,7 +174,7 @@ export function SwapCard(props: SwapCardProps) {
           <div>
             <dt>Pool</dt>
             <dd>
-              <a href={explorerAddress(props.details.pool)} rel="noreferrer">
+              <a href={explorerAddress(props.details.pool)} target="_blank" rel="noopener noreferrer">
                 {shortAddress(props.details.pool)}
               </a>
             </dd>
@@ -195,14 +195,14 @@ export function SwapCard(props: SwapCardProps) {
       {props.receipt ? (
         <p className="receipt">
           Swap submitted.{" "}
-          <a href={explorerTx(props.receipt.hash)} rel="noreferrer">
+          <a href={explorerTx(props.receipt.hash)} target="_blank" rel="noopener noreferrer">
             View receipt
           </a>
           {props.receipt.approvalHashes.length > 0 ? (
             <>
               {" "}
               ·{" "}
-              <a href={explorerTx(props.receipt.approvalHashes[0] ?? "")} rel="noreferrer">
+              <a href={explorerTx(props.receipt.approvalHashes[0] ?? "")} target="_blank" rel="noopener noreferrer">
                 Approval
               </a>
             </>
@@ -276,7 +276,8 @@ function TokenButton({ token, onClick }: { token: TokenChoice | null; onClick: (
 }
 
 function sanitizeAmount(value: string): string {
-  const cleaned = value.replace(/[^\d.]/g, "");
+  // Accept a comma as the decimal separator (e.g. Turkish/European keyboards: "0,5").
+  const cleaned = value.replace(/,/g, ".").replace(/[^\d.]/g, "");
   const [whole, ...rest] = cleaned.split(".");
   if (rest.length === 0) return whole;
   return `${whole}.${rest.join("").slice(0, 18)}`;

@@ -177,15 +177,15 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!tokenIn || !tokenOut || !market) {
+    if (tokenIn && tokenOut && tokenIn.toLowerCase() === tokenOut.toLowerCase()) {
       setQuote(null);
-      setQuoteError(tokenIn && tokenOut && markets.length > 0 ? "These tokens do not share a launch market." : null);
+      setQuoteError("Choose two different tokens.");
       setQuoteLoading(false);
       return;
     }
-    if (tokenIn.toLowerCase() === tokenOut.toLowerCase()) {
+    if (!tokenIn || !tokenOut || !market) {
       setQuote(null);
-      setQuoteError("Choose two different tokens.");
+      setQuoteError(tokenIn && tokenOut && markets.length > 0 ? "These tokens do not share a launch market." : null);
       setQuoteLoading(false);
       return;
     }
@@ -421,6 +421,7 @@ export function App() {
             setTokenOut(tokenIn);
             setPhase("idle");
             setReceipt(null);
+            setSwapError(null);
           }}
           slippageBps={slippageBps}
           onSlippage={setSlippageBps}
