@@ -284,7 +284,19 @@ export async function approvalStillNeeded(
   return approvals.some((approval, index) => allowances[index] < approval.amount);
 }
 
-const wethAbi = parseAbi(["function deposit() payable"]);
+const wethAbi = parseAbi(["function deposit() payable", "function withdraw(uint256 amount)"]);
+
+/** Stand-in address for native ETH in the token picker. Pools only trade WETH. */
+export const NATIVE_ETH = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE" as Address;
+
+export function isNativeEth(token: Address | null): boolean {
+  return token !== null && token.toLowerCase() === NATIVE_ETH.toLowerCase();
+}
+
+/** The token a pool sees: native ETH trades as WETH. */
+export function poolToken(token: Address | null): Address | null {
+  return isNativeEth(token) ? WRAPPED_NATIVE : token;
+}
 
 export function isWrappedNative(token: Address | null): boolean {
   return token !== null && token.toLowerCase() === WRAPPED_NATIVE.toLowerCase();
@@ -302,6 +314,21 @@ export async function wrapEth(input: { account: Address; wallet: WalletClient; a
   });
   const receipt = await quoteClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
   if (receipt.status !== "success") throw new Error("Wrapping ETH failed on chain.");
+  return hash;
+}
+
+/** Unwrap WETH back to native ETH and wait for the receipt. */
+export async function unwrapEth(input: { account: Address; wallet: WalletClient; amount: bigint }): Promise<Hash> {
+  const hash = await input.wallet.writeContract({
+    account: input.account,
+    chain: giwaChain,
+    address: WRAPPED_NATIVE,
+    abi: wethAbi,
+    functionName: "withdraw",
+    args: [input.amount],
+  });
+  const receipt = await quoteClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
+  if (receipt.status !== "success") throw new Error("Unwrapping WETH failed on chain.");
   return hash;
 }
 

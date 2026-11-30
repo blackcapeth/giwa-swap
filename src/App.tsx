@@ -19,8 +19,12 @@ import {
   approvalStillNeeded,
   executeQuotedSwap,
   findMarket,
+  isNativeEth,
   isWrappedNative,
+  NATIVE_ETH,
+  poolToken,
   quoteMarket,
+  unwrapEth,
   warmRoute,
   wrapEth,
   type QuoteView,
@@ -43,6 +47,29 @@ const GAS_RESERVE = parseEther("0.0002");
 const GAS_MIN = parseEther("0.000005");
 const HIGH_IMPACT_BPS = 500n;
 const SLIPPAGE_KEY = "giwa-swap.slippage.v1";
+const DISCONNECTED_KEY = "giwa-swap.disconnected.v1";
+
+function readFlag(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeFlag(key: string, on: boolean): void {
+  try {
+    if (on) localStorage.setItem(key, "1");
+    else localStorage.removeItem(key);
+  } catch {
+    // Private mode can block storage.
+  }
+}
+
+/** Default pay token for a launch: native ETH when the pool trades WETH. */
+function payTokenFor(market: Market): Address {
+  return isWrappedNative(market.quoteToken) ? NATIVE_ETH : market.quoteToken;
+}
 
 function initialSlippage(): number {
   try {
@@ -83,7 +110,10 @@ export function App() {
   const [reloadKey, setReloadKey] = useState(0);
 
   const urlToken = useRef<string | null>(tokenFromUrl());
-  const [tokenIn, setTokenIn] = useState<Address | null>(() => startMarket(initialMarkets(), urlToken.current)?.quoteToken ?? null);
+  const [tokenIn, setTokenIn] = useState<Address | null>(() => {
+    const start = startMarket(initialMarkets(), urlToken.current);
+    return start ? payTokenFor(start) : null;
+  });
   const [tokenOut, setTokenOut] = useState<Address | null>(() => startMarket(initialMarkets(), urlToken.current)?.token ?? null);
   const [amount, setAmount] = useState("0.001");
   const [slippageBps, setSlippageBps] = useState(initialSlippage);
@@ -91,7 +121,8 @@ export function App() {
   const [quote, setQuote] = useState<QuoteView | null>(null);
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
-  const [needsApproval, setNeedsApproval] = useState(false);
+  /** null while the allowance check for the current quote is still running. */
+  const [needsApproval, setNeedsApproval] = useState<boolean | null>(false);
 
   const [account, setAccount] = useState<Address | null>(null);
   const [chainId, setChainId] = useState<number | null>(null);
@@ -102,11 +133,15 @@ export function App() {
   const [walletBusy, setWalletBusy] = useState(false);
   const [walletNote, setWalletNote] = useState<string | null>(null);
 
-  const [phase, setPhase] = useState<"idle" | "wrapping" | "preparing" | "approving" | "swapping" | "done">("idle");
+  const [phase, setPhase] = useState<
+    "idle" | "wrapping" | "preparing" | "approving" | "swapping" | "unwrapping" | "done"
+  >("idle");
   const [swapError, setSwapError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<SwapReceipt | null>(null);
 
   const requestId = useRef(0);
+  const accountRef = useRef<Address | null>(null);
+  accountRef.current = account;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -160,7 +195,7 @@ export function App() {
     const match = markets.find((item) => item.token.toLowerCase() === wanted);
     if (!match) return;
     urlToken.current = null;
-    setTokenIn(match.quoteToken);
+    setTokenIn(payTokenFor(match));
     setTokenOut(match.token);
   }, [markets]);
 
@@ -168,16 +203,20 @@ export function App() {
     if (tokenIn && tokenOut) return;
     const market = preferredMarket(markets);
     if (!market) return;
-    setTokenIn(market.quoteToken);
+    setTokenIn(payTokenFor(market));
     setTokenOut(market.token);
   }, [markets, tokenIn, tokenOut]);
 
   const tokens = useMemo(() => tokenChoices(markets), [markets]);
   const payToken = tokens.find((token) => token.address === tokenIn) ?? null;
   const receiveToken = tokens.find((token) => token.address === tokenOut) ?? null;
+  const poolIn = poolToken(tokenIn);
+  const poolOut = poolToken(tokenOut);
+  const payIsEth = isNativeEth(tokenIn);
+  const receiveIsEth = isNativeEth(tokenOut);
   const market = useMemo(
-    () => (tokenIn && tokenOut ? findMarket(markets, tokenIn, tokenOut) : null),
-    [markets, tokenIn, tokenOut],
+    () => (poolIn && poolOut ? findMarket(markets, poolIn, poolOut) : null),
+    [markets, poolIn, poolOut],
   );
 
   useEffect(() => {
@@ -194,10 +233,12 @@ export function App() {
     const [eth, tokenBalance, outBalance] = await withRetry(() =>
       Promise.all([
         readEthBalance(account),
-        tokenIn ? readTokenBalance(account, tokenIn) : Promise.resolve(null),
-        tokenOut ? readTokenBalance(account, tokenOut) : Promise.resolve(null),
+        tokenIn ? (isNativeEth(tokenIn) ? readEthBalance(account) : readTokenBalance(account, tokenIn)) : Promise.resolve(null),
+        tokenOut ? (isNativeEth(tokenOut) ? readEthBalance(account) : readTokenBalance(account, tokenOut)) : Promise.resolve(null),
       ]),
     );
+    // Drop a read that finished after a disconnect or an account switch.
+    if (accountRef.current !== account) return;
     setEthBalance(eth);
     setPayBalance(tokenBalance);
     setReceiveBalance(outBalance);
@@ -232,7 +273,8 @@ export function App() {
 
   useEffect(() => {
     const provider = getInjected();
-    void readWallet()
+    // A visitor who pressed Disconnect stays disconnected until they connect again.
+    void (readFlag(DISCONNECTED_KEY) ? Promise.resolve(null) : readWallet())
       .then((wallet) => {
         if (!wallet) return;
         setAccount(wallet.address);
@@ -243,6 +285,7 @@ export function App() {
     const onAccounts = (...args: unknown[]) => {
       const accounts = args[0];
       const next = Array.isArray(accounts) ? accounts[0] : null;
+      if (next && readFlag(DISCONNECTED_KEY)) return;
       setAccount(typeof next === "string" ? (next as Address) : null);
       if (!next) setChainId(null);
     };
@@ -259,20 +302,24 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (tokenIn && tokenOut && tokenIn.toLowerCase() === tokenOut.toLowerCase()) {
+    if (poolIn && poolOut && poolIn.toLowerCase() === poolOut.toLowerCase()) {
       setQuote(null);
-      setQuoteError("Choose two different tokens.");
+      setQuoteError(
+        tokenIn?.toLowerCase() === tokenOut?.toLowerCase()
+          ? "Choose two different tokens."
+          : "ETH and WETH are the same asset here. Pick a launch token on the other side.",
+      );
       setQuoteLoading(false);
       return;
     }
-    if (!tokenIn || !tokenOut || !market) {
+    if (!poolIn || !poolOut || !market) {
       setQuote(null);
-      setQuoteError(tokenIn && tokenOut && markets.length > 0 ? "These tokens do not share a launch market." : null);
+      setQuoteError(poolIn && poolOut && markets.length > 0 ? "These tokens do not share a launch market." : null);
       setQuoteLoading(false);
       return;
     }
     const payDecimals =
-      tokenIn.toLowerCase() === market.quoteToken.toLowerCase() ? market.quoteDecimals : market.decimals;
+      poolIn.toLowerCase() === market.quoteToken.toLowerCase() ? market.quoteDecimals : market.decimals;
     const draft = amountDraft(amount, payDecimals);
     if (draft === "empty") {
       setQuote(null);
@@ -310,8 +357,8 @@ export function App() {
       }, 21_000);
       void quoteMarket({
         market,
-        tokenIn,
-        tokenOut,
+        tokenIn: poolIn,
+        tokenOut: poolOut,
         amountIn: parsed,
         slippageBps,
       })
@@ -342,7 +389,7 @@ export function App() {
       window.clearInterval(interval);
       requestId.current += 1;
     };
-  }, [amount, market?.decimals, market?.model, market?.quoteDecimals, market?.status, market?.tradablePool, slippageBps, tokenIn, tokenOut]);
+  }, [amount, market?.decimals, market?.model, market?.quoteDecimals, market?.status, market?.tradablePool, slippageBps, poolIn, poolOut]);
 
   useEffect(() => {
     if (!account || !quote) {
@@ -350,6 +397,7 @@ export function App() {
       return;
     }
     let cancelled = false;
+    setNeedsApproval(quote.approvals.length === 0 ? false : null);
     void approvalStillNeeded(account, quote.approvals)
       .then((needed) => {
         if (!cancelled) setNeedsApproval(needed);
@@ -367,33 +415,60 @@ export function App() {
   const quoteCurrent =
     quote &&
     parsedAmount &&
-    tokenIn &&
-    tokenOut &&
+    poolIn &&
+    poolOut &&
     quote.amountIn === parsedAmount &&
     quote.slippageBps === slippageBps &&
-    quote.tokenIn.toLowerCase() === tokenIn.toLowerCase() &&
-    quote.tokenOut.toLowerCase() === tokenOut.toLowerCase()
+    quote.tokenIn.toLowerCase() === poolIn.toLowerCase() &&
+    quote.tokenOut.toLowerCase() === poolOut.toLowerCase()
       ? quote
       : null;
   const payIsWeth = isWrappedNative(tokenIn);
   const shortfall =
     payBalance !== null && parsedAmount !== null && payBalance < parsedAmount ? parsedAmount - payBalance : 0n;
-  const wrapAmount =
-    payIsWeth && shortfall > 0n && ethBalance !== null && ethBalance >= shortfall + GAS_RESERVE ? shortfall : 0n;
-  const insufficient = shortfall > 0n && wrapAmount === 0n;
+  // Paying ETH wraps the whole amount; paying WETH wraps only what is missing.
+  const wrapAmount = payIsEth
+    ? parsedAmount !== null && ethBalance !== null && ethBalance >= parsedAmount + GAS_RESERVE
+      ? parsedAmount
+      : 0n
+    : payIsWeth && shortfall > 0n && ethBalance !== null && ethBalance >= shortfall + GAS_RESERVE
+      ? shortfall
+      : 0n;
+  const insufficient = payIsEth
+    ? parsedAmount !== null && ethBalance !== null && ethBalance < parsedAmount + GAS_RESERVE
+    : shortfall > 0n && wrapAmount === 0n;
+  const approvalSymbol = payIsEth ? "WETH" : payToken?.symbol ?? "token";
   const noGas = ethBalance !== null && ethBalance < GAS_MIN;
   const highImpact =
     quoteCurrent?.priceImpactBps !== null && quoteCurrent?.priceImpactBps !== undefined
       ? quoteCurrent.priceImpactBps >= HIGH_IMPACT_BPS
       : false;
   const swapping =
-    phase === "wrapping" || phase === "preparing" || phase === "approving" || phase === "swapping";
+    phase === "wrapping" ||
+    phase === "preparing" ||
+    phase === "approving" ||
+    phase === "swapping" ||
+    phase === "unwrapping";
   const maxAmount =
     payBalance === null || !payToken
       ? null
-      : payIsWeth && ethBalance !== null && ethBalance > GAS_RESERVE
-        ? payBalance + ethBalance - GAS_RESERVE
-        : payBalance;
+      : payIsEth
+        ? ethBalance !== null && ethBalance > GAS_RESERVE
+          ? ethBalance - GAS_RESERVE
+          : 0n
+        : payIsWeth && ethBalance !== null && ethBalance > GAS_RESERVE
+          ? payBalance + ethBalance - GAS_RESERVE
+          : payBalance;
+  const steps = [
+    wrapAmount > 0n ? "wrap" : null,
+    needsApproval ? "approve" : null,
+    "swap",
+    receiveIsEth ? "unwrap" : null,
+  ].filter((step): step is string => step !== null);
+  const stepsLabel =
+    steps.length === 1
+      ? "Swap"
+      : `${steps.slice(0, -1).join(", ").replace(/^./, (c) => c.toUpperCase())} and ${steps[steps.length - 1]}`;
 
   let buttonLabel = "Connect wallet";
   // While a transaction is in flight its step wins over background quote refreshes.
@@ -401,22 +476,17 @@ export function App() {
   else if (account && phase === "preparing") buttonLabel = "Preparing…";
   else if (account && phase === "approving") buttonLabel = "Approve in wallet…";
   else if (account && phase === "swapping") buttonLabel = "Confirm swap…";
+  else if (account && phase === "unwrapping") buttonLabel = "Unwrapping to ETH…";
   else if (account && wrongNetwork) buttonLabel = "Switch to GIWA Sepolia";
   else if (account && !parsedAmount) buttonLabel = "Enter an amount";
   else if (account && quoteError) buttonLabel = "No route";
   else if (account && quoteLoading && !quoteCurrent) buttonLabel = "Quoting…";
   else if (account && (payBalance === null || ethBalance === null)) buttonLabel = "Checking balance…";
+  else if (account && needsApproval === null) buttonLabel = "Checking approval…";
   else if (account && insufficient) buttonLabel = `Insufficient ${payToken?.symbol ?? "balance"}`;
   else if (account && noGas) buttonLabel = "Not enough ETH for gas";
-  else if (account && phase === "wrapping") buttonLabel = "Wrapping ETH…";
-  else if (account && phase === "approving") buttonLabel = "Approve in wallet…";
-  else if (account && phase === "swapping") buttonLabel = "Confirm swap…";
-  else if (account && phase === "preparing") buttonLabel = "Preparing…";
-  else if (account && wrapAmount > 0n)
-    buttonLabel = `Wrap ${formatAmount(wrapAmount, 18)} ETH and swap`;
-  else if (account && needsApproval) buttonLabel = `Approve ${payToken?.symbol ?? "token"} and swap`;
-  else if (account && highImpact) buttonLabel = "Swap anyway";
-  else if (account) buttonLabel = "Swap";
+  else if (account && highImpact) buttonLabel = `${stepsLabel} anyway`;
+  else if (account) buttonLabel = stepsLabel;
 
   const buttonDisabled =
     swapping ||
@@ -428,12 +498,14 @@ export function App() {
         noGas ||
         !quoteCurrent ||
         payBalance === null ||
-        ethBalance === null));
+        ethBalance === null ||
+        needsApproval === null));
 
   async function onConnect() {
     setWalletBusy(true);
     setWalletNote(null);
     try {
+      writeFlag(DISCONNECTED_KEY, false);
       const wallet = await connectWallet();
       setAccount(wallet.address);
       setChainId(wallet.chainId);
@@ -447,6 +519,25 @@ export function App() {
     } finally {
       setWalletBusy(false);
     }
+  }
+
+  function onDisconnect() {
+    writeFlag(DISCONNECTED_KEY, true);
+    accountRef.current = null;
+    setAccount(null);
+    setChainId(null);
+    setEthBalance(null);
+    setPayBalance(null);
+    setReceiveBalance(null);
+    setNeedsApproval(false);
+    setPhase("idle");
+    setReceipt(null);
+    setSwapError(null);
+    setWalletNote(null);
+    // Wallets that support it also drop the site's permission; others just stop being used here.
+    void getInjected()
+      ?.request({ method: "wallet_revokePermissions", params: [{ eth_accounts: {} }] })
+      .catch(() => undefined);
   }
 
   async function onSwitch() {
@@ -475,6 +566,7 @@ export function App() {
     setReceipt(null);
     const wallet = walletClientFor(account);
     let wrapHash: string | null = null;
+    let swapped: { hash: string; approvalHashes: readonly string[]; amountReceived: bigint | null } | null = null;
     try {
       if (wrapAmount > 0n) {
         setPhase("wrapping");
@@ -488,22 +580,45 @@ export function App() {
         slippageBps,
         onPhase: setPhase,
       });
+      swapped = result;
+      let unwrapHash: string | null = null;
+      if (receiveIsEth) {
+        if (result.amountReceived === null || result.amountReceived <= 0n) {
+          throw new Error("The swap finished but its WETH amount is unknown, so it was not unwrapped.");
+        }
+        setPhase("unwrapping");
+        unwrapHash = await unwrapEth({ account, wallet, amount: result.amountReceived });
+      }
       // Read the new balances before re-enabling the button, so a second click cannot reuse old ones.
       await refreshBalances().catch(() => undefined);
       setReceipt({
         hash: result.hash,
         approvalHashes: result.approvalHashes,
         wrapHash,
+        unwrapHash,
         received:
           result.amountReceived !== null && receiveToken
             ? `${formatAmount(result.amountReceived, receiveToken.decimals)} ${receiveToken.symbol}`
             : null,
       });
       setPhase("done");
+      // The public RPC can lag a block or two behind; read once more so balances settle.
+      window.setTimeout(() => void refreshBalances().catch(() => undefined), 4_000);
     } catch (error) {
       setPhase("idle");
       const message = explainError(error);
-      setSwapError(wrapHash ? `ETH was wrapped to WETH, but the swap did not finish: ${message}` : message);
+      if (swapped) {
+        setReceipt({
+          hash: swapped.hash,
+          approvalHashes: swapped.approvalHashes,
+          wrapHash,
+          unwrapHash: null,
+          received: null,
+        });
+        setSwapError(`The swap went through and you received WETH, but unwrapping to ETH did not finish: ${message}`);
+      } else {
+        setSwapError(wrapHash ? `ETH was wrapped to WETH, but the swap did not finish: ${message}` : message);
+      }
       void refreshBalances().catch(() => undefined);
     }
   }
@@ -532,6 +647,7 @@ export function App() {
         busy={walletBusy}
         onConnect={() => void onConnect()}
         onSwitch={() => void onSwitch()}
+        onDisconnect={onDisconnect}
       />
       <main>
         <SwapCard
@@ -564,8 +680,10 @@ export function App() {
           disabled={swapping}
           balanceLabel={
             payBalance !== null && payToken
-              ? `${formatAmount(payBalance, payToken.decimals)} ${payToken.symbol}` +
-                (payIsWeth && ethBalance !== null ? ` · ${formatEth(ethBalance)} ETH` : "")
+              ? payIsEth
+                ? `${formatEth(payBalance)} ETH`
+                : `${formatAmount(payBalance, payToken.decimals)} ${payToken.symbol}` +
+                  (payIsWeth && ethBalance !== null ? ` · ${formatEth(ethBalance)} ETH` : "")
               : null
           }
           receiveBalanceLabel={
@@ -586,8 +704,9 @@ export function App() {
           warning={
             quoteCurrent && highImpact && quoteCurrent.priceImpactBps !== null
               ? `High price impact: ${formatBps(Number(quoteCurrent.priceImpactBps))}. You may get much less than the market price.`
-              : quoteCurrent && wrapAmount > 0n
-                ? `You have ${payToken?.symbol ?? "WETH"} short by ${formatAmount(wrapAmount, 18)}. The app wraps that much ETH first (one extra wallet confirmation).`
+              : quoteCurrent && account && steps.length > 1
+                ? `Pools trade WETH, so this takes ${steps.length} wallet confirmations: ${steps.join(", ")}.` +
+                  (wrapAmount > 0n ? ` ${formatAmount(wrapAmount, 18)} ETH is wrapped first.` : "")
                 : null
           }
           noWallet={noWallet}
@@ -608,7 +727,7 @@ export function App() {
                       ? "Not required"
                       : "Your wallet approves this if it is needed"
                     : needsApproval && quoteCurrent.approvals[0]
-                      ? `${payToken?.symbol ?? "Token"} → ${shortAddress(quoteCurrent.approvals[0].spender)}`
+                      ? `${approvalSymbol} → ${shortAddress(quoteCurrent.approvals[0].spender)}`
                       : quoteCurrent.approvals.length === 0
                         ? "Not required"
                         : "Already approved",
@@ -637,7 +756,7 @@ export function App() {
           source={source}
           selected={tokenOut}
           onSelect={(market) => {
-            setTokenIn(market.quoteToken);
+            setTokenIn(payTokenFor(market));
             setTokenOut(market.token);
             writeTokenToUrl(market.token);
             setPhase("idle");
@@ -656,6 +775,7 @@ export type SwapReceipt = {
   hash: string;
   approvalHashes: readonly string[];
   wrapHash: string | null;
+  unwrapHash: string | null;
   received: string | null;
 };
 
@@ -682,6 +802,9 @@ function startMarket(markets: Market[], token: string | null): Market | null {
 
 function tokenChoices(markets: Market[]): TokenChoice[] {
   const map = new Map<string, TokenChoice>();
+  if (markets.some((market) => isWrappedNative(market.quoteToken))) {
+    map.set(NATIVE_ETH.toLowerCase(), { address: NATIVE_ETH, symbol: "ETH", name: "Ether", decimals: 18 });
+  }
   for (const market of markets) {
     map.set(market.quoteToken.toLowerCase(), {
       address: market.quoteToken,

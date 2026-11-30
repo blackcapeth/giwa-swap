@@ -254,6 +254,15 @@ export function SwapCard(props: SwapCardProps) {
               </a>
             </>
           ) : null}
+          {props.receipt.unwrapHash ? (
+            <>
+              {" "}
+              ·{" "}
+              <a href={explorerTx(props.receipt.unwrapHash)} target="_blank" rel="noopener noreferrer">
+                Unwrap
+              </a>
+            </>
+          ) : null}
           {props.receipt.wrapHash ? (
             <>
               {" "}

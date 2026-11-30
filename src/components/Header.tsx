@@ -9,6 +9,7 @@ type HeaderProps = {
   busy: boolean;
   onConnect: () => void;
   onSwitch: () => void;
+  onDisconnect: () => void;
 };
 
 export function Header({
@@ -19,6 +20,7 @@ export function Header({
   busy,
   onConnect,
   onSwitch,
+  onDisconnect,
 }: HeaderProps) {
   const wrongNetwork = connected && chainId !== GIWA_CHAIN_ID;
 
@@ -44,15 +46,20 @@ export function Header({
           {wrongNetwork ? `Wallet on chain ${chainId}` : `GIWA Sepolia · ${GIWA_CHAIN_ID}`}
         </p>
         {connected && address ? (
-          <button
-            type="button"
-            className="wallet"
-            onClick={wrongNetwork ? onSwitch : undefined}
-            disabled={busy || !wrongNetwork}
-          >
-            <span>{shortAddress(address)}</span>
-            <strong>{ethLabel ? `${ethLabel} ETH` : "…"}</strong>
-          </button>
+          <div className="wallet-group">
+            {wrongNetwork ? (
+              <button type="button" className="wallet primary" onClick={onSwitch} disabled={busy}>
+                Switch to GIWA Sepolia
+              </button>
+            ) : null}
+            <span className="wallet" title={`${address} · balance on GIWA Sepolia`}>
+              <span>{shortAddress(address)}</span>
+              <strong>{ethLabel ? `${ethLabel} ETH` : "…"}</strong>
+            </span>
+            <button type="button" className="text-button disconnect" onClick={onDisconnect} disabled={busy}>
+              Disconnect
+            </button>
+          </div>
         ) : (
           <button type="button" className="wallet primary" onClick={onConnect} disabled={busy}>
             {busy ? "Connecting…" : "Connect wallet"}

@@ -289,6 +289,10 @@ input {
 .site-footer p { margin: 0; }
 
 .balance { display: inline-flex; align-items: center; gap: 8px; }
+.modal .avatar { flex: none; display: grid; }
+.wallet-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.disconnect { font-size: 0.86rem; }
+.disconnect:hover { border-color: rgba(255, 180, 168, 0.4); color: var(--danger); }
 .max {
   padding: 2px 8px;
   border: 1px solid var(--line);
