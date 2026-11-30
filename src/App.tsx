@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Address } from "viem";
+import { formatUnits, parseEther, type Address } from "viem";
 import { GIWA_CHAIN_ID, deployment } from "./chain";
 import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
@@ -15,7 +15,16 @@ import {
   type Market,
   type MarketSource,
 } from "./markets";
-import { approvalStillNeeded, executeQuotedSwap, findMarket, quoteMarket, warmRoute, type QuoteView } from "./trading";
+import {
+  approvalStillNeeded,
+  executeQuotedSwap,
+  findMarket,
+  isWrappedNative,
+  quoteMarket,
+  warmRoute,
+  wrapEth,
+  type QuoteView,
+} from "./trading";
 import {
   connectWallet,
   formatEth,
@@ -28,6 +37,41 @@ import {
 } from "./wallet";
 
 const REFRESH_BUDGET_MS = 8_000;
+/** ETH kept back for gas when wrapping or using Max. Swaps on GIWA Sepolia cost far less. */
+const GAS_RESERVE = parseEther("0.0002");
+/** Below this the wallet cannot pay for even one transaction. */
+const GAS_MIN = parseEther("0.000005");
+const HIGH_IMPACT_BPS = 500n;
+const SLIPPAGE_KEY = "giwa-swap.slippage.v1";
+
+function initialSlippage(): number {
+  try {
+    const saved = Number(localStorage.getItem(SLIPPAGE_KEY));
+    return Number.isInteger(saved) && saved > 0 && saved <= 500 ? saved : 50;
+  } catch {
+    return 50;
+  }
+}
+
+function tokenFromUrl(): string | null {
+  try {
+    const value = new URLSearchParams(window.location.search).get("token");
+    return value && /^0x[0-9a-fA-F]{40}$/.test(value) ? value.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTokenToUrl(token: Address | null): void {
+  try {
+    const url = new URL(window.location.href);
+    if (token) url.searchParams.set("token", token);
+    else url.searchParams.delete("token");
+    window.history.replaceState(null, "", url);
+  } catch {
+    // URL sync is a convenience only.
+  }
+}
 
 export function App() {
   const [markets, setMarkets] = useState<Market[]>(() => initialMarkets());
@@ -38,10 +82,11 @@ export function App() {
   const [listLoading, setListLoading] = useState(() => initialMarkets().length === 0);
   const [reloadKey, setReloadKey] = useState(0);
 
-  const [tokenIn, setTokenIn] = useState<Address | null>(() => preferredMarket(initialMarkets())?.quoteToken ?? null);
-  const [tokenOut, setTokenOut] = useState<Address | null>(() => preferredMarket(initialMarkets())?.token ?? null);
+  const urlToken = useRef<string | null>(tokenFromUrl());
+  const [tokenIn, setTokenIn] = useState<Address | null>(() => startMarket(initialMarkets(), urlToken.current)?.quoteToken ?? null);
+  const [tokenOut, setTokenOut] = useState<Address | null>(() => startMarket(initialMarkets(), urlToken.current)?.token ?? null);
   const [amount, setAmount] = useState("0.001");
-  const [slippageBps, setSlippageBps] = useState(50);
+  const [slippageBps, setSlippageBps] = useState(initialSlippage);
 
   const [quote, setQuote] = useState<QuoteView | null>(null);
   const [quoteError, setQuoteError] = useState<string | null>(null);
@@ -52,12 +97,14 @@ export function App() {
   const [chainId, setChainId] = useState<number | null>(null);
   const [ethBalance, setEthBalance] = useState<bigint | null>(null);
   const [payBalance, setPayBalance] = useState<bigint | null>(null);
+  const [receiveBalance, setReceiveBalance] = useState<bigint | null>(null);
+  const [noWallet, setNoWallet] = useState(false);
   const [walletBusy, setWalletBusy] = useState(false);
   const [walletNote, setWalletNote] = useState<string | null>(null);
 
-  const [phase, setPhase] = useState<"idle" | "preparing" | "approving" | "swapping" | "done">("idle");
+  const [phase, setPhase] = useState<"idle" | "wrapping" | "preparing" | "approving" | "swapping" | "done">("idle");
   const [swapError, setSwapError] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<{ hash: string; approvalHashes: readonly string[] } | null>(null);
+  const [receipt, setReceipt] = useState<SwapReceipt | null>(null);
 
   const requestId = useRef(0);
 
@@ -108,6 +155,16 @@ export function App() {
   }, [reloadKey]);
 
   useEffect(() => {
+    const wanted = urlToken.current;
+    if (!wanted) return;
+    const match = markets.find((item) => item.token.toLowerCase() === wanted);
+    if (!match) return;
+    urlToken.current = null;
+    setTokenIn(match.quoteToken);
+    setTokenOut(match.token);
+  }, [markets]);
+
+  useEffect(() => {
     if (tokenIn && tokenOut) return;
     const market = preferredMarket(markets);
     if (!market) return;
@@ -131,22 +188,47 @@ export function App() {
     if (!account) {
       setEthBalance(null);
       setPayBalance(null);
+      setReceiveBalance(null);
       return;
     }
-    const [eth, tokenBalance] = await Promise.all([
-      readEthBalance(account),
-      tokenIn ? readTokenBalance(account, tokenIn) : Promise.resolve(null),
-    ]);
+    const [eth, tokenBalance, outBalance] = await withRetry(() =>
+      Promise.all([
+        readEthBalance(account),
+        tokenIn ? readTokenBalance(account, tokenIn) : Promise.resolve(null),
+        tokenOut ? readTokenBalance(account, tokenOut) : Promise.resolve(null),
+      ]),
+    );
     setEthBalance(eth);
     setPayBalance(tokenBalance);
-  }, [account, tokenIn]);
+    setReceiveBalance(outBalance);
+  }, [account, tokenIn, tokenOut]);
 
   useEffect(() => {
-    void refreshBalances().catch(() => {
-      setEthBalance(null);
-      setPayBalance(null);
-    });
-  }, [refreshBalances]);
+    // Token balances belong to the selected pair, so clear them until the new read lands.
+    setPayBalance(null);
+    setReceiveBalance(null);
+    let alive = true;
+    const load = () => {
+      // Keep the last known values on a failed read; the public RPC often rate limits.
+      void refreshBalances().catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(() => {
+      if (alive && document.visibilityState === "visible") load();
+    }, 30_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [refreshBalances, chainId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SLIPPAGE_KEY, String(slippageBps));
+    } catch {
+      // Private mode can block storage.
+    }
+  }, [slippageBps]);
 
   useEffect(() => {
     const provider = getInjected();
@@ -225,7 +307,7 @@ export function App() {
         setQuote(null);
         setQuoteError("The quote timed out. Try the amount again.");
         setQuoteLoading(false);
-      }, 12_000);
+      }, 21_000);
       void quoteMarket({
         market,
         tokenIn,
@@ -250,7 +332,10 @@ export function App() {
         });
     };
     debounce = window.setTimeout(run, 280);
-    interval = window.setInterval(run, 15_000);
+    interval = window.setInterval(() => {
+      // Keep the shared RPC budget for visible tabs.
+      if (document.visibilityState === "visible") run();
+    }, 20_000);
     return () => {
       window.clearTimeout(debounce);
       window.clearTimeout(kill);
@@ -290,27 +375,60 @@ export function App() {
     quote.tokenOut.toLowerCase() === tokenOut.toLowerCase()
       ? quote
       : null;
-  const insufficient =
-    payBalance !== null && parsedAmount !== null && payBalance < parsedAmount;
-  const swapping = phase === "preparing" || phase === "approving" || phase === "swapping";
+  const payIsWeth = isWrappedNative(tokenIn);
+  const shortfall =
+    payBalance !== null && parsedAmount !== null && payBalance < parsedAmount ? parsedAmount - payBalance : 0n;
+  const wrapAmount =
+    payIsWeth && shortfall > 0n && ethBalance !== null && ethBalance >= shortfall + GAS_RESERVE ? shortfall : 0n;
+  const insufficient = shortfall > 0n && wrapAmount === 0n;
+  const noGas = ethBalance !== null && ethBalance < GAS_MIN;
+  const highImpact =
+    quoteCurrent?.priceImpactBps !== null && quoteCurrent?.priceImpactBps !== undefined
+      ? quoteCurrent.priceImpactBps >= HIGH_IMPACT_BPS
+      : false;
+  const swapping =
+    phase === "wrapping" || phase === "preparing" || phase === "approving" || phase === "swapping";
+  const maxAmount =
+    payBalance === null || !payToken
+      ? null
+      : payIsWeth && ethBalance !== null && ethBalance > GAS_RESERVE
+        ? payBalance + ethBalance - GAS_RESERVE
+        : payBalance;
 
   let buttonLabel = "Connect wallet";
-  if (account && wrongNetwork) buttonLabel = "Switch to GIWA Sepolia";
+  // While a transaction is in flight its step wins over background quote refreshes.
+  if (account && phase === "wrapping") buttonLabel = "Wrapping ETH…";
+  else if (account && phase === "preparing") buttonLabel = "Preparing…";
+  else if (account && phase === "approving") buttonLabel = "Approve in wallet…";
+  else if (account && phase === "swapping") buttonLabel = "Confirm swap…";
+  else if (account && wrongNetwork) buttonLabel = "Switch to GIWA Sepolia";
   else if (account && !parsedAmount) buttonLabel = "Enter an amount";
   else if (account && quoteError) buttonLabel = "No route";
   else if (account && quoteLoading && !quoteCurrent) buttonLabel = "Quoting…";
-  else if (account && insufficient) buttonLabel = "Insufficient balance";
+  else if (account && (payBalance === null || ethBalance === null)) buttonLabel = "Checking balance…";
+  else if (account && insufficient) buttonLabel = `Insufficient ${payToken?.symbol ?? "balance"}`;
+  else if (account && noGas) buttonLabel = "Not enough ETH for gas";
+  else if (account && phase === "wrapping") buttonLabel = "Wrapping ETH…";
   else if (account && phase === "approving") buttonLabel = "Approve in wallet…";
   else if (account && phase === "swapping") buttonLabel = "Confirm swap…";
   else if (account && phase === "preparing") buttonLabel = "Preparing…";
+  else if (account && wrapAmount > 0n)
+    buttonLabel = `Wrap ${formatAmount(wrapAmount, 18)} ETH and swap`;
   else if (account && needsApproval) buttonLabel = `Approve ${payToken?.symbol ?? "token"} and swap`;
+  else if (account && highImpact) buttonLabel = "Swap anyway";
   else if (account) buttonLabel = "Swap";
 
   const buttonDisabled =
     swapping ||
     (account !== null &&
       !wrongNetwork &&
-      (!parsedAmount || Boolean(quoteError) || insufficient || !quoteCurrent));
+      (!parsedAmount ||
+        Boolean(quoteError) ||
+        insufficient ||
+        noGas ||
+        !quoteCurrent ||
+        payBalance === null ||
+        ethBalance === null));
 
   async function onConnect() {
     setWalletBusy(true);
@@ -324,6 +442,7 @@ export function App() {
         setChainId(next);
       }
     } catch (error) {
+      setNoWallet(!getInjected());
       setWalletNote(explainError(error));
     } finally {
       setWalletBusy(false);
@@ -354,21 +473,38 @@ export function App() {
     if (!quoteCurrent || !parsedAmount) return;
     setSwapError(null);
     setReceipt(null);
-    setPhase("preparing");
+    const wallet = walletClientFor(account);
+    let wrapHash: string | null = null;
     try {
+      if (wrapAmount > 0n) {
+        setPhase("wrapping");
+        wrapHash = await wrapEth({ account, wallet, amount: wrapAmount });
+      }
+      setPhase("preparing");
       const result = await executeQuotedSwap({
         quote: quoteCurrent,
         account,
-        wallet: walletClientFor(account),
+        wallet,
         slippageBps,
         onPhase: setPhase,
       });
-      setReceipt({ hash: result.hash, approvalHashes: result.approvalHashes });
+      // Read the new balances before re-enabling the button, so a second click cannot reuse old ones.
+      await refreshBalances().catch(() => undefined);
+      setReceipt({
+        hash: result.hash,
+        approvalHashes: result.approvalHashes,
+        wrapHash,
+        received:
+          result.amountReceived !== null && receiveToken
+            ? `${formatAmount(result.amountReceived, receiveToken.decimals)} ${receiveToken.symbol}`
+            : null,
+      });
       setPhase("done");
-      await refreshBalances();
     } catch (error) {
       setPhase("idle");
-      setSwapError(explainError(error));
+      const message = explainError(error);
+      setSwapError(wrapHash ? `ETH was wrapped to WETH, but the swap did not finish: ${message}` : message);
+      void refreshBalances().catch(() => undefined);
     }
   }
 
@@ -425,9 +561,36 @@ export function App() {
           }}
           slippageBps={slippageBps}
           onSlippage={setSlippageBps}
+          disabled={swapping}
           balanceLabel={
-            payBalance !== null && payToken ? `${formatAmount(payBalance, payToken.decimals)} ${payToken.symbol}` : null
+            payBalance !== null && payToken
+              ? `${formatAmount(payBalance, payToken.decimals)} ${payToken.symbol}` +
+                (payIsWeth && ethBalance !== null ? ` · ${formatEth(ethBalance)} ETH` : "")
+              : null
           }
+          receiveBalanceLabel={
+            receiveBalance !== null && receiveToken
+              ? `${formatAmount(receiveBalance, receiveToken.decimals)} ${receiveToken.symbol}`
+              : null
+          }
+          onMax={
+            maxAmount !== null && maxAmount > 0n && payToken
+              ? () => {
+                  setAmount(formatUnits(maxAmount, payToken.decimals));
+                  setPhase("idle");
+                  setReceipt(null);
+                  setSwapError(null);
+                }
+              : null
+          }
+          warning={
+            quoteCurrent && highImpact && quoteCurrent.priceImpactBps !== null
+              ? `High price impact: ${formatBps(Number(quoteCurrent.priceImpactBps))}. You may get much less than the market price.`
+              : quoteCurrent && wrapAmount > 0n
+                ? `You have ${payToken?.symbol ?? "WETH"} short by ${formatAmount(wrapAmount, 18)}. The app wraps that much ETH first (one extra wallet confirmation).`
+                : null
+          }
+          noWallet={noWallet}
           outputLabel={outputLabel}
           minOutLabel={minOutLabel}
           quoteLoading={quoteLoading}
@@ -460,7 +623,7 @@ export function App() {
             swapError ??
             walletNote ??
             (quoteCurrent
-              ? `Quote expires in 30 seconds and refreshes automatically. SDK deadline is 20 minutes. Deployment ${deployment.slot}.`
+              ? `Quote refreshes every 20 seconds. SDK deadline is 20 minutes. Deployment ${deployment.slot}.`
               : null)
           }
           receipt={receipt}
@@ -476,6 +639,7 @@ export function App() {
           onSelect={(market) => {
             setTokenIn(market.quoteToken);
             setTokenOut(market.token);
+            writeTokenToUrl(market.token);
             setPhase("idle");
             setReceipt(null);
             setSwapError(null);
@@ -486,6 +650,34 @@ export function App() {
       <Footer />
     </div>
   );
+}
+
+export type SwapReceipt = {
+  hash: string;
+  approvalHashes: readonly string[];
+  wrapHash: string | null;
+  received: string | null;
+};
+
+async function withRetry<T>(run: () => Promise<T>, attempts = 4): Promise<T> {
+  let last: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      last = error;
+      if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, 1_000 * 2 ** attempt));
+    }
+  }
+  throw last;
+}
+
+function startMarket(markets: Market[], token: string | null): Market | null {
+  if (token) {
+    const match = markets.find((market) => market.token.toLowerCase() === token);
+    if (match) return match;
+  }
+  return preferredMarket(markets);
 }
 
 function tokenChoices(markets: Market[]): TokenChoice[] {

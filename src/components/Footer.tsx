@@ -13,7 +13,12 @@ export function Footer() {
         launches on GIWA Sepolia.
       </p>
       <p className="fine">
-        Testnet only. Quotes come from the SDK. Your wallet signs every approval and swap.
+        Unofficial community app for GIWA Sepolia testnet, not run by GIWA or Upbit. Testnet tokens have no
+        value. Open source on{" "}
+        <a href="https://github.com/blackcapeth/giwa-swap" target="_blank" rel="noopener noreferrer">
+          GitHub
+        </a>
+        . Your wallet signs every approval and swap; this site never asks for a recovery phrase.
       </p>
     </footer>
   );

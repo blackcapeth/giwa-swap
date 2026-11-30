@@ -1,6 +1,7 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Address } from "viem";
 import { explorerAddress, explorerTx } from "../chain";
+import type { SwapReceipt } from "../App";
 import { formatBps, hueFromAddress, shortAddress } from "../format";
 
 export type TokenChoice = {
@@ -31,6 +32,11 @@ type SwapCardProps = {
   slippageBps: number;
   onSlippage: (bps: number) => void;
   balanceLabel: string | null;
+  receiveBalanceLabel: string | null;
+  onMax: (() => void) | null;
+  warning: string | null;
+  noWallet: boolean;
+  disabled: boolean;
   outputLabel: string;
   minOutLabel: string | null;
   quoteLoading: boolean;
@@ -40,7 +46,7 @@ type SwapCardProps = {
   buttonDisabled: boolean;
   onAction: () => void;
   note: string | null;
-  receipt: { hash: string; approvalHashes: readonly string[] } | null;
+  receipt: SwapReceipt | null;
 };
 
 const PRESETS = [10, 50, 100];
@@ -49,12 +55,28 @@ export function SwapCard(props: SwapCardProps) {
   const [picker, setPicker] = useState<"in" | "out" | null>(null);
   const [slippageOpen, setSlippageOpen] = useState(false);
   const [customSlippage, setCustomSlippage] = useState("");
+  const [search, setSearch] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
   const slippageId = useId();
+  const customInvalid = customSlippage.trim() !== "" && !validSlippage(customSlippage);
+  const filtered = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    if (!term) return props.tokens;
+    return props.tokens.filter(
+      (token) =>
+        token.symbol.toLowerCase().includes(term) ||
+        token.name.toLowerCase().includes(term) ||
+        token.address.toLowerCase() === term ||
+        (term.startsWith("0x") && token.address.toLowerCase().startsWith(term)),
+    );
+  }, [props.tokens, search]);
   const tokenIn = props.tokens.find((token) => token.address === props.tokenIn) ?? null;
   const tokenOut = props.tokens.find((token) => token.address === props.tokenOut) ?? null;
 
   useEffect(() => {
     if (!picker) return;
+    setSearch("");
+    searchRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setPicker(null);
     };
@@ -100,16 +122,20 @@ export function SwapCard(props: SwapCardProps) {
                   inputMode="decimal"
                   value={customSlippage}
                   placeholder="0.30"
+                  aria-invalid={customInvalid}
                   onChange={(event) => {
                     const next = event.target.value;
                     setCustomSlippage(next);
-                    const parsed = Number(next.replace(",", "."));
-                    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 5) {
-                      props.onSlippage(Math.round(parsed * 100));
+                    if (validSlippage(next)) {
+                      props.onSlippage(Math.round(Number(next.replace(",", ".")) * 100));
                     }
                   }}
                 />
               </label>
+              {customInvalid ? <p className="hint warn">Enter a value from 0.01 to 5%.</p> : null}
+              {props.slippageBps >= 300 ? (
+                <p className="hint">High slippage. The swap can fill at a much worse price.</p>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -118,7 +144,14 @@ export function SwapCard(props: SwapCardProps) {
       <div className="field">
         <div className="field-label">
           <span>You pay</span>
-          <span>{props.balanceLabel ? `Balance ${props.balanceLabel}` : "Balance —"}</span>
+          <span className="balance">
+            {props.balanceLabel ? `Balance ${props.balanceLabel}` : "Balance —"}
+            {props.onMax ? (
+              <button type="button" className="max" onClick={props.onMax} disabled={props.disabled}>
+                Max
+              </button>
+            ) : null}
+          </span>
         </div>
         <div className="field-row">
           <input
@@ -126,13 +159,14 @@ export function SwapCard(props: SwapCardProps) {
             aria-label="Amount to pay"
             placeholder="0.0"
             value={props.amount}
+            disabled={props.disabled}
             onChange={(event) => props.onAmount(sanitizeAmount(event.target.value))}
           />
-          <TokenButton token={tokenIn} onClick={() => setPicker("in")} />
+          <TokenButton token={tokenIn} disabled={props.disabled} onClick={() => setPicker("in")} />
         </div>
       </div>
 
-      <button type="button" className="flip" onClick={props.onFlip} aria-label="Flip tokens">
+      <button type="button" className="flip" onClick={props.onFlip} aria-label="Flip tokens" disabled={props.disabled}>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M7 8h10M14 5l3 3-3 3M17 16H7M10 13l-3 3 3 3" />
         </svg>
@@ -141,15 +175,19 @@ export function SwapCard(props: SwapCardProps) {
       <div className="field receive">
         <div className="field-label">
           <span>You receive</span>
-          <span>{props.quoteLoading ? "Quoting…" : "Estimated"}</span>
+          <span>
+            {props.quoteLoading ? "Quoting…" : "Estimated"}
+            {props.receiveBalanceLabel ? ` · Balance ${props.receiveBalanceLabel}` : ""}
+          </span>
         </div>
         <div className="field-row">
           <output className={props.quoteLoading ? "loading" : ""}>{props.outputLabel}</output>
-          <TokenButton token={tokenOut} onClick={() => setPicker("out")} />
+          <TokenButton token={tokenOut} disabled={props.disabled} onClick={() => setPicker("out")} />
         </div>
       </div>
 
       {props.quoteError ? <p className="alert">{props.quoteError}</p> : null}
+      {props.warning ? <p className="banner">{props.warning}</p> : null}
 
       {props.details ? (
         <dl className="details">
@@ -191,10 +229,19 @@ export function SwapCard(props: SwapCardProps) {
       <button type="button" className="submit" disabled={props.buttonDisabled} onClick={props.onAction}>
         {props.buttonLabel}
       </button>
-      {props.note ? <p className="note">{props.note}</p> : null}
+      {props.note ? <p className="note" role="status">{props.note}</p> : null}
+      {props.noWallet ? (
+        <p className="note">
+          On a phone, open this page inside your wallet app's browser, for example{" "}
+          <a href={`https://metamask.app.link/dapp/${window.location.host}${window.location.pathname}`}>
+            open in MetaMask
+          </a>
+          .
+        </p>
+      ) : null}
       {props.receipt ? (
-        <p className="receipt">
-          Swap submitted.{" "}
+        <p className="receipt" role="status">
+          Swap confirmed.{props.receipt.received ? ` You received ${props.receipt.received}.` : ""}{" "}
           <a href={explorerTx(props.receipt.hash)} target="_blank" rel="noopener noreferrer">
             View receipt
           </a>
@@ -204,6 +251,15 @@ export function SwapCard(props: SwapCardProps) {
               ·{" "}
               <a href={explorerTx(props.receipt.approvalHashes[0] ?? "")} target="_blank" rel="noopener noreferrer">
                 Approval
+              </a>
+            </>
+          ) : null}
+          {props.receipt.wrapHash ? (
+            <>
+              {" "}
+              ·{" "}
+              <a href={explorerTx(props.receipt.wrapHash)} target="_blank" rel="noopener noreferrer">
+                Wrap
               </a>
             </>
           ) : null}
@@ -225,11 +281,22 @@ export function SwapCard(props: SwapCardProps) {
                 Close
               </button>
             </div>
+            <input
+              ref={searchRef}
+              className="search"
+              type="search"
+              placeholder="Search name, symbol or address"
+              aria-label="Search tokens"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
             {props.tokens.length === 0 ? (
               <p className="empty-inline">No tokens yet. Launches will show up here.</p>
+            ) : filtered.length === 0 ? (
+              <p className="empty-inline">No token matches “{search.trim()}”.</p>
             ) : (
               <ul>
-                {props.tokens.map((token) => (
+                {filtered.map((token) => (
                   <li key={token.address}>
                     <button
                       type="button"
@@ -261,9 +328,17 @@ export function SwapCard(props: SwapCardProps) {
   );
 }
 
-function TokenButton({ token, onClick }: { token: TokenChoice | null; onClick: () => void }) {
+function TokenButton({
+  token,
+  onClick,
+  disabled,
+}: {
+  token: TokenChoice | null;
+  onClick: () => void;
+  disabled: boolean;
+}) {
   return (
-    <button type="button" className="token" onClick={onClick}>
+    <button type="button" className="token" onClick={onClick} disabled={disabled}>
       <span
         className="avatar small"
         style={token ? { background: `hsl(${hueFromAddress(token.address)} 42% 28%)` } : undefined}
@@ -281,4 +356,9 @@ function sanitizeAmount(value: string): string {
   const [whole, ...rest] = cleaned.split(".");
   if (rest.length === 0) return whole;
   return `${whole}.${rest.join("").slice(0, 18)}`;
+}
+
+function validSlippage(value: string): boolean {
+  const parsed = Number(value.replace(",", "."));
+  return value.trim() !== "" && Number.isFinite(parsed) && parsed > 0 && parsed <= 5;
 }

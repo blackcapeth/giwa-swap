@@ -122,7 +122,10 @@ export async function refreshMarkets(
   let apiMarkets: Market[] | null = null;
   let apiFailed = false;
   try {
-    apiMarkets = await marketsFromDataApi(AbortSignal.any([handlers.signal, AbortSignal.timeout(DATA_API_TIMEOUT_MS)]));
+    apiMarkets = await marketsFromDataApi(
+      AbortSignal.any([handlers.signal, AbortSignal.timeout(DATA_API_TIMEOUT_MS)]),
+      current,
+    );
     publish(apiMarkets);
   } catch {
     apiFailed = true;
@@ -148,7 +151,7 @@ export async function refreshMarkets(
   };
 }
 
-async function marketsFromDataApi(signal: AbortSignal): Promise<Market[]> {
+async function marketsFromDataApi(signal: AbortSignal, known: readonly Market[]): Promise<Market[]> {
   const data = new AmmoraDataApiClient(DATA_API_URL);
   const summaries = [];
   let cursor: string | undefined;
@@ -188,7 +191,7 @@ async function marketsFromDataApi(signal: AbortSignal): Promise<Market[]> {
     priceUsd: priceByToken.get(item.address.toLowerCase()) ?? null,
   }));
 
-  return hydrateMarkets(seeds);
+  return hydrateMarkets(seeds, known);
 }
 
 async function scanRecentWindow(
@@ -245,7 +248,7 @@ async function scanRecentWindow(
     }
     if (failures > 3) return;
     if (seeds.length > 0 && !signal.aborted) {
-      const hydrated = await hydrateMarkets(seeds);
+      const hydrated = await hydrateMarkets(seeds, known);
       found += hydrated.length;
       if (hydrated.length > 0) onFound(hydrated);
     }
@@ -303,7 +306,30 @@ type Seed = {
   priceUsd: number | null;
 };
 
-async function hydrateMarkets(seeds: Seed[]): Promise<Market[]> {
+type TokenMeta = { token: Address; symbol: string; name: string; decimals: number };
+
+/** Token symbol, name and decimals never change, so known launches need no metadata reads. */
+function knownMeta(known: readonly Market[]): Map<string, TokenMeta> {
+  const map = new Map<string, TokenMeta>();
+  for (const market of known) {
+    map.set(market.token.toLowerCase(), {
+      token: market.token,
+      symbol: market.symbol,
+      name: market.name,
+      decimals: market.decimals,
+    });
+    map.set(market.quoteToken.toLowerCase(), {
+      token: market.quoteToken,
+      symbol: market.quoteSymbol,
+      name: market.quoteName,
+      decimals: market.quoteDecimals,
+    });
+  }
+  return map;
+}
+
+
+async function hydrateMarkets(seeds: Seed[], known: readonly Market[] = []): Promise<Market[]> {
   if (seeds.length === 0) return [];
 
   const partial = (
@@ -349,10 +375,12 @@ async function hydrateMarkets(seeds: Seed[]): Promise<Market[]> {
     return { ...item, registryKind };
   });
 
+  const cachedMeta = knownMeta(known);
   const tokenSet = new Map<string, Address>();
   for (const item of withKind) {
-    tokenSet.set(item.token.toLowerCase(), item.token);
-    tokenSet.set(item.quoteToken.toLowerCase(), item.quoteToken);
+    for (const token of [item.token, item.quoteToken]) {
+      if (!cachedMeta.has(token.toLowerCase())) tokenSet.set(token.toLowerCase(), token);
+    }
   }
   const metas = (
     await mapLimited([...tokenSet.values()], 4, async (token) => {
@@ -375,7 +403,8 @@ async function hydrateMarkets(seeds: Seed[]): Promise<Market[]> {
       }
     })
   ).filter((item): item is NonNullable<typeof item> => item !== null);
-  const metaByToken = new Map(metas.map((item) => [item.token.toLowerCase(), item]));
+  const metaByToken = new Map(cachedMeta);
+  for (const item of metas) metaByToken.set(item.token.toLowerCase(), item);
 
   const markets = withKind.flatMap((item): Market[] => {
     const base = metaByToken.get(item.token.toLowerCase());

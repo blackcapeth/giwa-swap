@@ -11,11 +11,12 @@ import {
 } from "@ammora-protocol/sdk";
 import {
   erc20Abi,
+  parseAbi,
   type Address,
   type Hash,
   type WalletClient,
 } from "viem";
-import { quoteClient } from "./chain";
+import { WRAPPED_NATIVE, giwaChain, quoteClient } from "./chain";
 import type { Market } from "./markets";
 
 export type QuoteView = {
@@ -35,7 +36,8 @@ export type QuoteView = {
   approvals: readonly ERC20ApprovalRequirement[];
 };
 
-const QUOTE_TIMEOUT_MS = 12_000;
+const QUOTE_TIMEOUT_MS = 20_000;
+const ROUTE_CLIENT_TTL_MS = 5 * 60_000;
 
 const SWAP_MODELS = new Set<AmmoraSwapModel>(["almm", "concentrated", "compounding", "dbc"]);
 
@@ -57,7 +59,9 @@ export function warmRoute(market: Market): void {
 function getRouteClient(market: Market): Promise<AmmoraRouteClient> {
   const key = `${market.model}:${market.tradablePool.toLowerCase()}`;
   const cached = routeCache.get(key);
-  if (cached && Date.now() - cached.at < 40_000) return cached.client;
+  // Building a route client verifies the pool's code and config with ~20 RPC reads.
+  // That does not change between quotes, so reuse it; prices are read fresh on every quote.
+  if (cached && Date.now() - cached.at < ROUTE_CLIENT_TTL_MS) return cached.client;
   const client = (async () => {
     const verificationBlock = await resolveAmmoraFinalizedHead(
       [quoteClient],
@@ -147,9 +151,8 @@ async function quoteMarketAttempts(input: {
       return quote;
     } catch (error) {
       last = error;
-      const message = error instanceof Error ? error.message : "";
-      if (!/429|rate limit|over rate/i.test(message) || attempt === 2) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+      if (!isRateLimit(error) || attempt === 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1_500 * (attempt + 1)));
     }
   }
   throw last;
@@ -198,6 +201,9 @@ async function quoteMarketOnce(input: {
       approvals: quote.approvals,
     };
   } catch (routeError) {
+    // A rate limit is not a pricing failure: asking the swap client would only send the same
+    // reads again. Let quoteMarketAttempts back off and retry instead.
+    if (isRateLimit(routeError)) throw routeError;
     const swaps = await getSwapClient();
     try {
       const prepared = await swaps.prepareExactIn({
@@ -238,6 +244,24 @@ async function quoteMarketOnce(input: {
   }
 }
 
+function isRateLimit(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    const value = current as { message?: unknown; details?: unknown; status?: unknown; code?: unknown; cause?: unknown };
+    if (value.status === 429 || value.code === -32016) return true;
+    const text = `${typeof value.message === "string" ? value.message : ""} ${typeof value.details === "string" ? value.details : ""}`;
+    if (/429|rate limit|over rate/i.test(text)) return true;
+    current = value.cause;
+  }
+  return false;
+}
+
+function isBusyRpc(error: unknown): boolean {
+  if (isRateLimit(error)) return true;
+  const code = (error as { code?: unknown })?.code;
+  return code === "AMMORA_SDK_RPC_UNAVAILABLE";
+}
+
 function isSwapModel(model: string): model is AmmoraSwapModel {
   return SWAP_MODELS.has(model as AmmoraSwapModel);
 }
@@ -260,6 +284,27 @@ export async function approvalStillNeeded(
   return approvals.some((approval, index) => allowances[index] < approval.amount);
 }
 
+const wethAbi = parseAbi(["function deposit() payable"]);
+
+export function isWrappedNative(token: Address | null): boolean {
+  return token !== null && token.toLowerCase() === WRAPPED_NATIVE.toLowerCase();
+}
+
+/** Wrap native ETH into WETH and wait for the receipt. */
+export async function wrapEth(input: { account: Address; wallet: WalletClient; amount: bigint }): Promise<Hash> {
+  const hash = await input.wallet.writeContract({
+    account: input.account,
+    chain: giwaChain,
+    address: WRAPPED_NATIVE,
+    abi: wethAbi,
+    functionName: "deposit",
+    value: input.amount,
+  });
+  const receipt = await quoteClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
+  if (receipt.status !== "success") throw new Error("Wrapping ETH failed on chain.");
+  return hash;
+}
+
 export async function executeQuotedSwap(input: {
   quote: QuoteView;
   account: Address;
@@ -268,16 +313,25 @@ export async function executeQuotedSwap(input: {
   onPhase: (phase: "approving" | "swapping") => void;
 }): Promise<{ hash: Hash; approvalHashes: readonly Hash[]; amountReceived: bigint | null }> {
   const swaps = await getSwapClient();
-  const prepared = await swaps.prepareExactIn({
-    model: input.quote.model,
-    pool: input.quote.pool,
-    tokenIn: input.quote.tokenIn,
-    amountIn: input.quote.amountIn,
-    payer: input.account,
-    recipient: input.account,
-    slippageBps: input.slippageBps,
-    executionMode: "direct-wallet",
-  });
+  // Preparing only reads chain state, so it is safe to retry when the public RPC is busy.
+  let prepared: Awaited<ReturnType<AmmoraSwapClient["prepareExactIn"]>> | null = null;
+  for (let attempt = 0; prepared === null; attempt += 1) {
+    try {
+      prepared = await swaps.prepareExactIn({
+        model: input.quote.model,
+        pool: input.quote.pool,
+        tokenIn: input.quote.tokenIn,
+        amountIn: input.quote.amountIn,
+        payer: input.account,
+        recipient: input.account,
+        slippageBps: input.slippageBps,
+        executionMode: "direct-wallet",
+      });
+    } catch (error) {
+      if (attempt >= 3 || !isBusyRpc(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1_500 * (attempt + 1)));
+    }
+  }
   const result = await prepared.execute(input.wallet, {
     sendApprovals: true,
     exactApproval: true,

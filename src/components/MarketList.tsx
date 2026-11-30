@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import type { Address } from "viem";
 import { formatUsd, hueFromAddress, shortAddress, statusLabel } from "../format";
 import type { Market, MarketSource } from "../markets";
@@ -25,6 +26,20 @@ export function MarketList({
   onSelect,
   onRetry,
 }: MarketListProps) {
+  const [search, setSearch] = useState("");
+  const term = search.trim().toLowerCase();
+  const shown = useMemo(
+    () =>
+      term
+        ? markets.filter(
+            (market) =>
+              market.symbol.toLowerCase().includes(term) ||
+              market.name.toLowerCase().includes(term) ||
+              market.token.toLowerCase().startsWith(term),
+          )
+        : markets,
+    [markets, term],
+  );
   return (
     <section className="panel markets" aria-labelledby="markets-title">
       <div className="panel-head">
@@ -72,8 +87,20 @@ export function MarketList({
 
       {status ? <p className="status-line">{status}</p> : null}
 
+      {markets.length > 6 ? (
+        <input
+          className="search"
+          type="search"
+          placeholder={`Search ${markets.length} launches`}
+          aria-label="Search launches"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+        />
+      ) : null}
+      {term && shown.length === 0 ? <p className="quiet">No launch matches “{search.trim()}”.</p> : null}
+
       <ul className="market-list">
-        {markets.map((market) => {
+        {shown.map((market) => {
           const price = formatUsd(market.priceUsd);
           const active = selected?.toLowerCase() === market.token.toLowerCase();
           return (
